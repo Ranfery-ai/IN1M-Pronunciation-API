@@ -8,6 +8,8 @@ import re
 import json
 import os
 from threading import Lock
+import asyncio
+from starlette.concurrency import run_in_threadpool
 from typing import Optional
 
 app = FastAPI(title="IN1M Pronunciation API")
@@ -30,6 +32,13 @@ app.add_middleware(
 MODEL_NAME = os.getenv("WHISPER_MODEL", "base.en")
 model: Optional[WhisperModel] = None
 model_lock = Lock()
+# Limit inference memory while keeping the event loop available for health checks.
+inference_slot = asyncio.Semaphore(1)
+
+async def transcribe_async(path: str) -> str:
+    async with inference_slot:
+        return await run_in_threadpool(transcribe_file, path)
+
 
 def get_model() -> WhisperModel:
     global model
@@ -88,7 +97,7 @@ async def evaluate_sentence(
 ):
     temp_path = await save_upload(audio)
     try:
-        transcript = transcribe_file(temp_path)
+        transcript = await transcribe_async(temp_path)
         heard_tokens = tokens(transcript)
         target = normalize(target_word)
 
@@ -176,7 +185,7 @@ async def evaluate_batch(
         if not all(isinstance(word, str) and normalize(word) for word in expected):
             raise HTTPException(status_code=400, detail="Every expected word must be a non-empty string")
 
-        transcript = transcribe_file(temp_path)
+        transcript = await transcribe_async(temp_path)
         heard = tokens(transcript)
         results = align_expected_to_transcript(expected, heard)
 
