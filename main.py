@@ -2,18 +2,48 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from faster_whisper import WhisperModel
 from difflib import SequenceMatcher
-from pathlib import Path
-import tempfile
+import io
+import logging
 import re
 import json
 import os
+import time
 from threading import Lock
 import asyncio
 from starlette.concurrency import run_in_threadpool
+from starlette.formparsers import MultiPartParser
+from starlette.responses import JSONResponse
 from typing import Optional
 
 app = FastAPI(title="IN1M Pronunciation API")
+# Never log student names, IP addresses, audio or transcripts here.
+log = logging.getLogger("uvicorn.error")
 
+# A block of 50 words takes about 1 to 3 MB, so 10 MB leaves plenty of room.
+MAX_AUDIO_BYTES = 10 * 1024 * 1024
+MAX_REQUEST_BYTES = MAX_AUDIO_BYTES + 64 * 1024
+# Keep every accepted recording in memory. By default, uploads over 1 MB are
+# written to a temporary file on disk while the form is being read.
+MultiPartParser.spool_max_size = MAX_REQUEST_BYTES
+
+
+class LimitRequestSize:
+    """Reject oversized uploads before reading them."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            length = dict(scope["headers"]).get(b"content-length", b"")
+            if length.isdigit() and int(length) > MAX_REQUEST_BYTES:
+                response = JSONResponse({"detail": "Recording is too large"}, status_code=413)
+                return await response(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+# CORS is added last so that it also covers the 413 responses above.
+app.add_middleware(LimitRequestSize)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -35,9 +65,12 @@ model_lock = Lock()
 # Limit inference memory while keeping the event loop available for health checks.
 inference_slot = asyncio.Semaphore(1)
 
-async def transcribe_async(path: str) -> str:
+async def transcribe_async(audio: io.BytesIO) -> str:
     async with inference_slot:
-        return await run_in_threadpool(transcribe_file, path)
+        started = time.perf_counter()
+        transcript = await run_in_threadpool(transcribe_audio, audio)
+        log.info("Evaluation finished in %.1f s", time.perf_counter() - started)
+        return transcript
 
 
 def get_model() -> WhisperModel:
@@ -65,9 +98,9 @@ def token_similarity(a: str, b: str) -> float:
         return 1.0
     return SequenceMatcher(None, a, b).ratio()
 
-def transcribe_file(path: str) -> str:
+def transcribe_audio(audio: io.BytesIO) -> str:
     segments, _ = get_model().transcribe(
-        path,
+        audio,
         language="en",
         beam_size=5,
         vad_filter=True,
@@ -75,18 +108,24 @@ def transcribe_file(path: str) -> str:
     )
     return " ".join(s.text.strip() for s in segments).strip()
 
-async def save_upload(audio: UploadFile) -> str:
-    suffix = Path(audio.filename or "attempt.webm").suffix or ".webm"
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(await audio.read())
-        return tmp.name
+async def read_upload(audio: UploadFile) -> io.BytesIO:
+    """Return the recording in memory. It is never saved to disk."""
+    try:
+        data = await audio.read(MAX_AUDIO_BYTES + 1)
+    finally:
+        await audio.close()
+    if len(data) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Recording is too large")
+    if not data:
+        raise HTTPException(status_code=400, detail="Recording is empty")
+    return io.BytesIO(data)
 
 @app.get("/")
 def health():
     return {
         "status": "ok",
         "service": "IN1M Pronunciation API",
-        "version": "3.2",
+        "version": "3.3",
         "model": "ready" if model is not None else "loads on first evaluation",
     }
 
@@ -95,9 +134,8 @@ async def evaluate_sentence(
     audio: UploadFile = File(...),
     target_word: str = Form(...)
 ):
-    temp_path = await save_upload(audio)
-    try:
-        transcript = await transcribe_async(temp_path)
+    with await read_upload(audio) as recording:
+        transcript = await transcribe_async(recording)
         heard_tokens = tokens(transcript)
         target = normalize(target_word)
 
@@ -116,9 +154,6 @@ async def evaluate_sentence(
             "word_count": word_count,
             "pass": passed,
         }
-    finally:
-        try: os.remove(temp_path)
-        except OSError: pass
 
 def align_expected_to_transcript(expected_words, transcript_tokens):
     """
@@ -173,8 +208,7 @@ async def evaluate_batch(
     audio: UploadFile = File(...),
     expected_words: str = Form(...)
 ):
-    temp_path = await save_upload(audio)
-    try:
+    with await read_upload(audio) as recording:
         try:
             expected = json.loads(expected_words)
         except json.JSONDecodeError as exc:
@@ -185,7 +219,7 @@ async def evaluate_batch(
         if not all(isinstance(word, str) and normalize(word) for word in expected):
             raise HTTPException(status_code=400, detail="Every expected word must be a non-empty string")
 
-        transcript = await transcribe_async(temp_path)
+        transcript = await transcribe_async(recording)
         heard = tokens(transcript)
         results = align_expected_to_transcript(expected, heard)
 
@@ -193,6 +227,3 @@ async def evaluate_batch(
             "transcript": transcript,
             "results": results,
         }
-    finally:
-        try: os.remove(temp_path)
-        except OSError: pass
